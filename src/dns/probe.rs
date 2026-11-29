@@ -29,7 +29,17 @@ impl Probe {
         let config =
             ResolverConfig::from_name_servers(ips.into_iter().map(NameServerConfig::udp_and_tcp).collect());
 
-        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+        // No cache. Every caller asks because the answer may have changed, and
+        // `wait_for_txt` polls a name it has just created: one early NXDOMAIN
+        // would otherwise be cached for the zone's negative TTL (1800s on
+        // Cloudflare), far past the propagation timeout.
+        let mut builder = Resolver::builder_with_config(config, TokioRuntimeProvider::default());
+        let opts = builder.options_mut();
+        opts.cache_size = 0;
+        opts.positive_max_ttl = Some(Duration::ZERO);
+        opts.negative_max_ttl = Some(Duration::ZERO);
+
+        let resolver = builder
             .build()
             .map_err(|e| Error::Dns(format!("building resolver: {e}")))?;
 
