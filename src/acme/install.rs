@@ -91,6 +91,12 @@ fn write_temp(final_path: &Path, contents: &[u8]) -> Result<std::path::PathBuf> 
 /// era left behind, so onboarding does not re-issue every domain at once and
 /// walk straight into Let's Encrypt's rate limits.
 pub fn read_expiry(config: &Config, fqdn: &str, key_type: KeyType) -> Result<Option<i64>> {
+    Ok(read_cert(config, fqdn, key_type)?.map(|(not_after, _)| not_after))
+}
+
+/// The leaf's expiry and whether Let's Encrypt staging issued it (its issuer
+/// names carry `(STAGING)`), or `None` if the file is not there.
+pub fn read_cert(config: &Config, fqdn: &str, key_type: KeyType) -> Result<Option<(i64, bool)>> {
     let path = config.cert_dir_for(fqdn).join(format!("{key_type}.pem"));
     if !path.exists() {
         return Ok(None);
@@ -107,7 +113,8 @@ pub fn read_expiry(config: &Config, fqdn: &str, key_type: KeyType) -> Result<Opt
         .parse_x509()
         .map_err(|e| Error::Acme(format!("parsing {}: {e}", path.display())))?;
 
-    Ok(Some(cert.validity().not_after.timestamp()))
+    let staging = cert.issuer().to_string().contains("STAGING");
+    Ok(Some((cert.validity().not_after.timestamp(), staging)))
 }
 
 #[cfg(test)]

@@ -28,6 +28,8 @@
 //! effect on the next restart for every subsystem at once, never for one
 //! and not the others.
 
+use artisan_middleware::dusa_collection_utils::core::logger::LogLevel;
+use artisan_middleware::dusa_collection_utils::log;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}};
 
@@ -381,7 +383,10 @@ impl Config {
         let path = path.unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
         if !path.exists() {
             // Defaults are deliberately safe to boot with: staging ACME,
-            // shadow publishing, purchasing off.
+            // shadow publishing, purchasing off. Said out loud, though: a
+            // config that is silently not read looks exactly like a setting
+            // that does nothing.
+            log!(LogLevel::Warn, "{} not found; running on built-in defaults (acme.staging = true)", path.display());
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)

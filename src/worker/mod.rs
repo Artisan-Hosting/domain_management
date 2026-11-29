@@ -31,11 +31,14 @@
 //! process boundary.
 
 mod register;
+mod renew;
+
+pub use renew::enqueue_renewals;
 
 use artisan_middleware::dusa_collection_utils::core::logger::LogLevel;
 use artisan_middleware::dusa_collection_utils::log;
 use sqlx::{MySqlPool, Row};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::billing::BillingClient;
 use crate::config::{Config, Secrets};
@@ -57,10 +60,13 @@ const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// before it's enough to rule out "this will never succeed."
 const MAX_ATTEMPTS: i32 = 5;
 /// How long a claim holds before [`Worker::reap_expired`] considers it
-/// abandoned. Generous relative to any job kind's expected runtime today
-/// (a single Cloudflare or Stripe round trip), so a slow-but-alive worker
-/// is never mistaken for a crashed one.
-const LOCK_DURATION_SECS: i64 = 300;
+/// abandoned. Must outlast a certificate issuance (`register`, `renew`):
+/// two ACME orders, each waiting up to `acme.propagation_timeout_secs` for
+/// DNS, so a slow-but-alive worker is never mistaken for a crashed one and
+/// its job handed out a second time.
+const LOCK_DURATION_SECS: i64 = 1800;
+/// How often [`Worker::enqueue_renewals`] looks for certificates due.
+const RENEW_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 /// How soon a [`JobOutcome::Waiting`] result is checked again -- short,
 /// since this is polling for an external event (a Stripe payment, a
 /// Cloudflare registration) resolving, not backing off from a failure.
@@ -74,7 +80,6 @@ const WAIT_POLL_SECS: i64 = 5;
 struct Job {
     id: u64,
     kind: String,
-    #[allow(dead_code)] // read by a job kind's own handler once one exists that needs it
     domain_id: Option<u64>,
     order_id: Option<u64>,
     /// Raw JSON text, left unparsed here -- what shape it needs is a
@@ -127,7 +132,15 @@ impl Worker {
     /// except by being dropped (the task this runs in is aborted at
     /// shutdown, per the seam noted in `grpc::serve`).
     pub async fn run(self) {
+        let mut last_sweep: Option<Instant> = None;
         loop {
+            if last_sweep.map_or(true, |t| t.elapsed() >= RENEW_SWEEP_INTERVAL) {
+                if let Err(err) = enqueue_renewals(&self.pool, false).await {
+                    log!(LogLevel::Warn, "job worker: renewal sweep failed: {}", err);
+                }
+                last_sweep = Some(Instant::now());
+            }
+
             if let Err(err) = self.reap_expired().await {
                 log!(LogLevel::Warn, "job worker: could not reap expired claims: {}", err);
             }
@@ -251,13 +264,16 @@ impl Worker {
     async fn run_job(&self, job: Job) {
         let outcome = match job.kind.as_str() {
             "register" => self.run_register(&job).await,
+            "renew" => self.run_renew(&job).await,
             other => JobOutcome::Failed(format!("job {}: unknown kind {other:?}", job.id)),
         };
 
         match outcome {
             JobOutcome::Done => self.finish(&job, "done", None).await,
             JobOutcome::Waiting => self.wait(&job).await,
-            JobOutcome::Failed(err) if job.attempts >= MAX_ATTEMPTS => {
+            // `renew` never retries here: its failure already pushed the
+            // certificate's `renew_after` out for a later sweep (see `renew`).
+            JobOutcome::Failed(err) if job.attempts >= MAX_ATTEMPTS || job.kind == "renew" => {
                 log!(
                     LogLevel::Error,
                     "job {} ({}): failed permanently after {} attempt(s): {}",

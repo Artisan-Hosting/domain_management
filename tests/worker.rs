@@ -1267,3 +1267,87 @@ mod purchase {
         insert(&db, "a.example", "q-3").await.expect("a failed order releases its name");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Certificate renewal sweep.
+// ---------------------------------------------------------------------------
+
+/// A domain with one certificate whose `renew_after` is `renew_in_secs` from now.
+async fn insert_domain_with_cert(db: &TestDb, fqdn: &str, status: &str, renew_in_secs: i64) -> u64 {
+    let domain_id = sqlx::query(
+        "INSERT INTO domains (fqdn, organization_id, source, status, challenge_target) \
+         VALUES (?, 'org-1', 'imported', ?, '_acme-challenge.example.net')",
+    )
+    .bind(fqdn)
+    .bind(status)
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .last_insert_id();
+    sqlx::query(
+        "INSERT INTO certificates (domain_id, key_type, not_after, renew_after) \
+         VALUES (?, 'ecc', DATE_ADD(NOW(), INTERVAL 30 DAY), DATE_ADD(NOW(), INTERVAL ? SECOND))",
+    )
+    .bind(domain_id)
+    .bind(renew_in_secs)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    domain_id
+}
+
+#[tokio::test]
+async fn the_renewal_sweep_queues_only_due_active_domains_once() {
+    if !have_mariadb() {
+        eprintln!("skipping: mariadb-install-db/mariadbd not available");
+        return;
+    }
+    let db = TestDb::start("renew-sweep").await;
+    let due = insert_domain_with_cert(&db, "due.test", "active", -60).await;
+    insert_domain_with_cert(&db, "not-due.test", "active", 86_400).await;
+    insert_domain_with_cert(&db, "removed.test", "removed", -60).await;
+
+    assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap(), 1);
+    assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap(), 0, "a live renew job must not be queued twice");
+
+    let domain_id: u64 = sqlx::query("SELECT domain_id FROM jobs WHERE kind = 'renew'")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+        .get("domain_id");
+    assert_eq!(domain_id, due);
+
+    // --force picks up the not-yet-due active domain too, but never a removed one.
+    assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, true).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_renewal_fails_once_and_backs_the_certificate_off() {
+    if !have_mariadb() {
+        eprintln!("skipping: mariadb-install-db/mariadbd not available");
+        return;
+    }
+    let db = TestDb::start("renew-fail").await;
+    let domain_id = insert_domain_with_cert(&db, "due.test", "active", -60).await;
+
+    // Default config has no acme.alias_zone_id, so issuance fails before any network call.
+    let worker = db.worker();
+    ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap();
+    assert!(worker.run_once().await.unwrap());
+
+    let job = sqlx::query("SELECT state, attempts FROM jobs WHERE kind = 'renew'").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(job.get::<String, _>("state"), "failed", "renew must not burn ACME retries in the job loop");
+    assert_eq!(job.get::<i32, _>("attempts"), 1);
+
+    let cert = sqlx::query(
+        "SELECT fail_count, last_error, renew_after > NOW() AS backed_off FROM certificates WHERE domain_id = ?",
+    )
+    .bind(domain_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cert.get::<i32, _>("fail_count"), 1);
+    assert!(cert.get::<Option<String>, _>("last_error").unwrap().contains("alias_zone_id"));
+    assert!(cert.get::<bool, _>("backed_off"));
+    assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap(), 0, "a backed-off certificate is not requeued");
+}

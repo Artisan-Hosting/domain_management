@@ -374,7 +374,7 @@ impl Worker {
 
         // Same core the CLI's `issue` command and `ForceRenew`/`VerifyDomainNow`
         // use -- see its own doc comment for why this is one function.
-        match crate::acme::issue_and_install(&self.config, &self.secrets, &order.fqdn).await {
+        match crate::acme::issue_and_install(&self.config, &self.secrets, &order.fqdn, &challenge_target).await {
             Ok(_) => {}
             Err(err) => return JobOutcome::Failed(format!("order {}: issuing the certificate: {err}", order.id)),
         }

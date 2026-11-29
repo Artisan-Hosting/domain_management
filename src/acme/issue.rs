@@ -38,6 +38,8 @@ impl Issuer {
         fqdn: &str,
         challenge_target: &str,
     ) -> Result<Vec<IssuedCert>> {
+        self.check_challenge_cname(fqdn, challenge_target).await?;
+
         let authoritative = self.authoritative_probe().await;
         let mut issued = Vec::with_capacity(KeyType::ALL.len());
 
@@ -50,6 +52,27 @@ impl Issuer {
         }
 
         Ok(issued)
+    }
+
+    /// The CA follows `_acme-challenge.<fqdn>` to wherever it points, so the
+    /// TXT values must go to that same place. Checked before any order is
+    /// placed: a mismatch is a certain failed validation, and failed
+    /// validations count against Let's Encrypt's rate limits.
+    async fn check_challenge_cname(&self, fqdn: &str, challenge_target: &str) -> Result<()> {
+        let name = format!("_acme-challenge.{fqdn}");
+        let target = challenge_target.trim_end_matches('.');
+        // The alias zone's own apex: its challenge name *is* the target.
+        if name.eq_ignore_ascii_case(target) {
+            return Ok(());
+        }
+        match self.public.cname(&name).await? {
+            Some(actual) if actual.trim_end_matches('.').eq_ignore_ascii_case(target) => Ok(()),
+            actual => Err(Error::Acme(format!(
+                "{fqdn}: {name} points at {}, but this issuance would write its challenge to {target}; \
+                 fix the CNAME or the domain's stored challenge_target before issuing",
+                actual.as_deref().unwrap_or("nothing (no CNAME)")
+            ))),
+        }
     }
 
     async fn issue_one(
