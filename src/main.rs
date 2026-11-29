@@ -177,6 +177,19 @@ enum Command {
         force: bool,
     },
 
+    /// Show every domain's certificates as they are on disk (days left,
+    /// staging or production) next to what the database believes, then the
+    /// job queue: what is running, and how recent jobs ended.
+    Certs {
+        /// Write the on-disk expiry into the database where the two disagree.
+        #[arg(long)]
+        sync: bool,
+
+        /// How many finished jobs to show.
+        #[arg(long, default_value_t = 15)]
+        jobs: u32,
+    },
+
     /// Stage the nginx tree, test it, and publish a release to R2.
     Publish {
         /// Stage and run `nginx -t`, but upload nothing.
@@ -297,6 +310,7 @@ async fn run(cli: Cli) -> Result<()> {
             log!(LogLevel::Info, "queued {} renewal(s); the running service's worker issues them", queued);
             Ok(())
         }
+        Command::Certs { sync, jobs } => certs_command(config, secrets, sync, jobs).await,
         Command::Publish { dry_run } => {
             let outcome = publish::publish(&config, &secrets, dry_run).await?;
             log!(
@@ -487,7 +501,49 @@ async fn issue_one(config: Config, secrets: Secrets, domain: &str, force: bool) 
         }
     }
 
-    let (installed, snippet_outcome) = acme::issue_and_install(&config, &secrets, domain, &config.challenge_target_for(domain)).await?;
+    // The database is optional here (see above), but when it is reachable the
+    // domain's row is the truth: adopted domains are CNAME'd at the legacy
+    // challenge target, not the per-domain hash, and `ListCertificates` reads
+    // expiry from `certificates`, not from disk.
+    let row = match lookup_domain(&secrets, domain).await {
+        Ok(row) => row,
+        Err(err) => {
+            log!(LogLevel::Warn, "{domain}: database unavailable, issuing without recording: {err}");
+            None
+        }
+    };
+    let challenge_target = row
+        .as_ref()
+        .map(|(_, d)| d.challenge_target.clone())
+        .unwrap_or_else(|| config.challenge_target_for(domain));
+
+    let (installed, snippet_outcome) = match acme::issue_and_install(&config, &secrets, domain, &challenge_target).await {
+        Ok(done) => done,
+        Err(err) => {
+            // Leave the failure where `certs` can show it later -- a rate
+            // limit seen once in a terminal is otherwise gone.
+            if let Some((pool, d)) = &row {
+                let msg = format!("{domain}: issue (cli) failed: {err}");
+                if let Err(e) = db::domains::record_renewal_failure(pool, d.id, &msg, 6 * 3600).await {
+                    log!(LogLevel::Warn, "{domain}: could not record the failure: {e}");
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some((pool, d)) = &row {
+        for key_type in acme::KeyType::ALL {
+            if let Ok(Some(not_after)) = acme::install::read_expiry(&config, domain, key_type) {
+                let renew_after = not_after - config.acme.renew_before_days * 86_400;
+                if let Err(err) =
+                    db::domains::record_certificate(pool, d.id, key_type.as_str(), not_after, renew_after).await
+                {
+                    log!(LogLevel::Warn, "{domain}: could not record the {key_type} certificate: {err}");
+                }
+            }
+        }
+    }
 
     log!(
         LogLevel::Info,
@@ -522,6 +578,134 @@ async fn issue_one(config: Config, secrets: Secrets, domain: &str, force: bool) 
     }
 
     Ok(())
+}
+
+/// The domain's row and a pool to write back with, or `None` when no
+/// `DATABASE_URL` is configured or the domain is not one this service tracks.
+async fn lookup_domain(secrets: &Secrets, domain: &str) -> Result<Option<(sqlx::MySqlPool, db::domains::DomainRow)>> {
+    if secrets.database_url.is_empty() {
+        return Ok(None);
+    }
+    let pool = db::connect(&secrets.database_url).await?;
+    Ok(db::domains::find_full_by_id_or_fqdn(&pool, domain).await?.map(|row| (pool, row)))
+}
+
+async fn certs_command(config: Config, secrets: Secrets, sync: bool, job_limit: u32) -> Result<()> {
+    use sqlx::Row;
+    use std::collections::{BTreeMap, HashMap};
+
+    secrets.require(&[("DATABASE_URL", &secrets.database_url)])?;
+    let pool = db::connect(&secrets.database_url).await?;
+    let now = chrono::Utc::now().timestamp();
+    let days = |t: i64| (t - now).div_euclid(86_400);
+
+    let domains: Vec<(u64, String, String)> =
+        sqlx::query("SELECT id, fqdn, status FROM domains WHERE status <> 'removed' ORDER BY fqdn")
+            .fetch_all(&pool)
+            .await?
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("fqdn"), r.get("status")))
+            .collect();
+    let in_db: HashMap<(u64, String), db::domains::CertRow> = db::domains::list_certificates(&pool, None, 0)
+        .await?
+        .into_iter()
+        .map(|(id, c)| ((id, c.key_type.clone()), c))
+        .collect();
+
+    println!("CERTIFICATES  (disk = what nginx serves, db = what the service believes)");
+    println!("{:<40} {:<9} {:<4} {:>9} {:>7} {:<10} {:>5}  {}", "DOMAIN", "STATUS", "KEY", "DISK DAYS", "DB DAYS", "ISSUER", "FAILS", "LAST ERROR");
+    let mut synced = 0;
+    for (id, fqdn, status) in &domains {
+        for key_type in acme::KeyType::ALL {
+            let disk = acme::install::read_cert(&config, fqdn, key_type).unwrap_or_else(|err| {
+                log!(LogLevel::Warn, "{fqdn}: {err}");
+                None
+            });
+            let row = in_db.get(&(*id, key_type.as_str().to_owned()));
+            if disk.is_none() && row.is_none() {
+                continue;
+            }
+            let db_after = row.and_then(|c| c.not_after);
+            let (disk_days, issuer) = match disk {
+                Some((after, staging)) => (days(after).to_string(), if staging { "STAGING" } else { "production" }),
+                None => ("missing".to_owned(), "-"),
+            };
+            let db_days = db_after.map_or("-".to_owned(), |t| days(t).to_string());
+            let mismatch = matches!((disk, db_after), (Some((d, _)), Some(b)) if d != b) || (disk.is_some() && db_after.is_none());
+            println!(
+                "{:<40} {:<9} {:<4} {:>9} {:>7}{} {:<10} {:>5}  {}",
+                fqdn,
+                status,
+                key_type,
+                disk_days,
+                db_days,
+                if mismatch { "*" } else { " " },
+                issuer,
+                row.map_or(0, |c| c.fail_count),
+                flag(row.and_then(|c| c.last_error.as_deref())),
+            );
+            if sync && mismatch {
+                let (not_after, _) = disk.expect("mismatch implies a cert on disk");
+                let renew_after = not_after - config.acme.renew_before_days * 86_400;
+                db::domains::sync_certificate(&pool, *id, key_type.as_str(), not_after, renew_after).await?;
+                synced += 1;
+            }
+        }
+    }
+    if sync {
+        println!("synced {synced} row(s) from disk");
+    } else {
+        println!("* = database disagrees with disk; --sync writes the disk value back");
+    }
+
+    let job_cols = "SELECT j.id, j.kind, d.fqdn, j.state, j.attempts, j.locked_by, j.last_error, \
+                    DATE_FORMAT(j.updated_at, '%Y-%m-%d %H:%i') AS updated \
+                    FROM jobs j LEFT JOIN domains d ON d.id = j.domain_id";
+    let active = sqlx::query(&format!("{job_cols} WHERE j.state IN ('queued','running') ORDER BY j.id"))
+        .fetch_all(&pool)
+        .await?;
+    let recent = sqlx::query(&format!(
+        "{job_cols} WHERE j.state NOT IN ('queued','running') ORDER BY j.updated_at DESC, j.id DESC LIMIT ?"
+    ))
+    .bind(job_limit)
+    .fetch_all(&pool)
+    .await?;
+
+    for (title, rows) in [("JOBS IN PROGRESS", &active), ("RECENT JOBS", &recent)] {
+        println!("\n{title}");
+        if rows.is_empty() {
+            println!("  (none)");
+            continue;
+        }
+        println!("{:>6} {:<9} {:<40} {:<20} {:>3} {:<16} {}", "ID", "KIND", "DOMAIN", "STATE", "TRY", "UPDATED", "LAST ERROR");
+        let mut by_state: BTreeMap<String, u32> = BTreeMap::new();
+        for r in rows.iter() {
+            let state: String = r.get("state");
+            *by_state.entry(state.clone()).or_default() += 1;
+            let locked: Option<String> = r.get("locked_by");
+            println!(
+                "{:>6} {:<9} {:<40} {:<20} {:>3} {:<16} {}",
+                r.get::<u64, _>("id"),
+                r.get::<String, _>("kind"),
+                r.get::<Option<String>, _>("fqdn").unwrap_or_else(|| "-".into()),
+                if state == "running" { format!("running@{}", locked.unwrap_or_default()) } else { state },
+                r.get::<i32, _>("attempts"),
+                r.get::<Option<String>, _>("updated").unwrap_or_default(),
+                flag(r.get::<Option<String>, _>("last_error").as_deref()),
+            );
+        }
+        let summary: Vec<String> = by_state.iter().map(|(s, n)| format!("{n} {s}")).collect();
+        println!("  {}", summary.join(", "));
+    }
+    Ok(())
+}
+
+/// An error trimmed to one line, with Let's Encrypt rate limits called out:
+/// instant-acme prints the problem type, `urn:ietf:params:acme:error:rateLimited`.
+fn flag(err: Option<&str>) -> String {
+    let Some(err) = err else { return String::new() };
+    let line: String = err.lines().next().unwrap_or("").chars().take(160).collect();
+    if err.contains("rateLimited") { format!("RATE LIMITED: {line}") } else { line }
 }
 
 async fn serve(config: Config, secrets: Secrets) -> Result<()> {

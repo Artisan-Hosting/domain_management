@@ -340,6 +340,26 @@ pub async fn record_certificate(
     Ok(())
 }
 
+/// Brings a row's dates in line with the certificate on disk, for one
+/// installed outside the worker. Unlike [`record_certificate`] it leaves
+/// `issued_at`, `fail_count` and `last_error` alone: this is a correction,
+/// not an issuance, and must not reset `ForceRenew`'s cooldown or hide an
+/// error nobody has read yet.
+pub async fn sync_certificate(pool: &MySqlPool, domain_id: u64, key_type: &str, not_after: i64, renew_after: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO certificates (domain_id, key_type, not_after, renew_after) \
+         VALUES (?, ?, FROM_UNIXTIME(?), FROM_UNIXTIME(?)) \
+         ON DUPLICATE KEY UPDATE not_after = VALUES(not_after), renew_after = VALUES(renew_after)",
+    )
+    .bind(domain_id)
+    .bind(key_type)
+    .bind(not_after)
+    .bind(renew_after)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A renewal attempt failed: count it, keep the error for `ListCertificates`,
 /// and push `renew_after` out so the worker's sweep does not requeue it
 /// before `retry_in_secs` has passed.

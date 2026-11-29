@@ -1307,7 +1307,6 @@ async fn the_renewal_sweep_queues_only_due_active_domains_once() {
     insert_domain_with_cert(&db, "not-due.test", "active", 86_400).await;
     insert_domain_with_cert(&db, "removed.test", "removed", -60).await;
 
-    let worker = db.worker();
     assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap(), 1);
     assert_eq!(ais_domains::worker::enqueue_renewals(&db.pool, false).await.unwrap(), 0, "a live renew job must not be queued twice");
 
