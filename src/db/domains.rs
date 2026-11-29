@@ -329,12 +329,28 @@ pub async fn record_certificate(
         "INSERT INTO certificates (domain_id, key_type, not_after, renew_after, issued_at) \
          VALUES (?, ?, FROM_UNIXTIME(?), FROM_UNIXTIME(?), NOW()) \
          ON DUPLICATE KEY UPDATE not_after = VALUES(not_after), renew_after = VALUES(renew_after), \
-         issued_at = NOW()",
+         issued_at = NOW(), fail_count = 0, last_error = NULL",
     )
     .bind(domain_id)
     .bind(key_type)
     .bind(not_after)
     .bind(renew_after)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A renewal attempt failed: count it, keep the error for `ListCertificates`,
+/// and push `renew_after` out so the worker's sweep does not requeue it
+/// before `retry_in_secs` has passed.
+pub async fn record_renewal_failure(pool: &MySqlPool, domain_id: u64, error: &str, retry_in_secs: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE certificates SET fail_count = fail_count + 1, last_error = ?, \
+         renew_after = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE domain_id = ?",
+    )
+    .bind(error)
+    .bind(retry_in_secs)
+    .bind(domain_id)
     .execute(pool)
     .await?;
     Ok(())

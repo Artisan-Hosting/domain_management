@@ -73,14 +73,15 @@ pub struct IssuedCert {
 /// the same reasoning `cloudflare::dns::ensure_challenge_cname`'s own doc
 /// comment gives for being one function with several callers.
 ///
-/// Computes the challenge target itself -- `Config::challenge_target_for` is
-/// pure and per-domain, so every caller already agrees on the value -- rather
-/// than taking one as a parameter that could drift from what's actually
-/// stored on the domain's row.
+/// Takes the challenge target rather than computing it: adopted domains are
+/// CNAME'd at `acme.legacy_challenge_target`, not at
+/// `Config::challenge_target_for`'s per-domain hash, so callers with a
+/// domain row pass its stored `challenge_target`.
 pub async fn issue_and_install(
     config: &Config,
     secrets: &Secrets,
     fqdn: &str,
+    challenge_target: &str,
 ) -> Result<(Vec<install::InstalledPaths>, crate::vhost::snippet::SnippetOutcome)> {
     if config.acme.alias_zone_id.is_empty() {
         return Err(Error::Config(
@@ -89,12 +90,11 @@ pub async fn issue_and_install(
     }
 
     let cf = CfSuite::new(config, secrets)?;
-    let challenge_target = config.challenge_target_for(fqdn);
 
     let account = account::load_or_create(config).await?;
     let issuer = issue::Issuer::new(config.clone(), cf)?;
 
-    let certs = issuer.issue_pair(&account, fqdn, &challenge_target).await?;
+    let certs = issuer.issue_pair(&account, fqdn, challenge_target).await?;
     let installed = install::write_pair(config, fqdn, &certs)?;
     let snippet_outcome = crate::vhost::snippet::ensure(config, fqdn)?;
 

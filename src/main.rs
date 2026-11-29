@@ -167,6 +167,16 @@ enum Command {
         force: bool,
     },
 
+    /// Queue renewals for every active domain whose certificate is due, now
+    /// rather than at the next hourly sweep. Only queues: the running
+    /// service's worker does the issuing, one domain at a time.
+    Renew {
+        /// Re-issue every active domain's certificates, due or not. Each one
+        /// spends two Let's Encrypt orders.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Stage the nginx tree, test it, and publish a release to R2.
     Publish {
         /// Stage and run `nginx -t`, but upload nothing.
@@ -281,6 +291,12 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Issue { domain, force } => issue_one(config, secrets, &domain, force).await,
+        Command::Renew { force } => {
+            let pool = db::connect(&secrets.database_url).await?;
+            let queued = ais_domains::worker::enqueue_renewals(&pool, force).await?;
+            log!(LogLevel::Info, "queued {} renewal(s); the running service's worker issues them", queued);
+            Ok(())
+        }
         Command::Publish { dry_run } => {
             let outcome = publish::publish(&config, &secrets, dry_run).await?;
             log!(
@@ -471,7 +487,7 @@ async fn issue_one(config: Config, secrets: Secrets, domain: &str, force: bool) 
         }
     }
 
-    let (installed, snippet_outcome) = acme::issue_and_install(&config, &secrets, domain).await?;
+    let (installed, snippet_outcome) = acme::issue_and_install(&config, &secrets, domain, &config.challenge_target_for(domain)).await?;
 
     log!(
         LogLevel::Info,

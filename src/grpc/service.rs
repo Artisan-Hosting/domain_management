@@ -1506,7 +1506,7 @@ impl DomainService for Domains {
         // this domain is already active -- a repeated VerifyDomainNow on a
         // healthy domain should not burn a certificate issuance every time.
         if row.status != "active" {
-            match crate::acme::issue_and_install(&self.config, &self.secrets, &row.fqdn).await {
+            match crate::acme::issue_and_install(&self.config, &self.secrets, &row.fqdn, &row.challenge_target).await {
                 Ok(_) => {
                     for key_type in KeyType::ALL {
                         if let Ok(Some(not_after)) =
@@ -2776,7 +2776,12 @@ impl DomainService for Domains {
             }
         }
 
-        crate::acme::issue_and_install(&self.config, &self.secrets, &existing.fqdn)
+        let challenge_target = domains_db::find_full(&self.pool, existing.id)
+            .await
+            .map_err(Status::from)?
+            .ok_or_else(|| Status::not_found(format!("no domain {}", existing.fqdn)))?
+            .challenge_target;
+        crate::acme::issue_and_install(&self.config, &self.secrets, &existing.fqdn, &challenge_target)
             .await
             .map_err(Status::from)?;
 
