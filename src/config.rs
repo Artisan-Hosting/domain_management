@@ -42,6 +42,7 @@ pub const DEFAULT_ENV_PATH: &str = "/opt/artisan/etc/ais_domains.env";
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub grpc: Grpc,
+    pub rest: Rest,
     pub auth: Auth,
     pub billing: Billing,
     pub acme: Acme,
@@ -250,6 +251,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             grpc: Grpc::default(),
+            rest: Rest::default(),
             auth: Auth::default(),
             billing: Billing::default(),
             acme: Acme::default(),
@@ -260,6 +262,47 @@ impl Default for Config {
             pricing: Pricing::default(),
             purchasing: Purchasing::default(),
             free_zone: FreeZone::default(),
+        }
+    }
+}
+
+/// The REST channel (`crate::rest`): the same RPCs as JSON over HTTPS, for
+/// a trusted integration that authenticates with a token this service mints
+/// (`ais_domains api-token create`) instead of an ais_auth session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rest {
+    /// Off unless turned on.
+    pub enabled: bool,
+    /// The address to listen on. Bind the one private interface the
+    /// integration reaches you on, not 0.0.0.0.
+    pub bind: String,
+    /// Peers allowed to connect: exact IPs or CIDRs, checked against the TCP
+    /// peer address (forwarding headers are ignored). Empty refuses everyone.
+    pub allowed_ips: Vec<String>,
+    /// Server certificate and key (PEM). Empty means the gRPC server's own,
+    /// from `MTLS_CERT_PATH`/`MTLS_KEY_PATH`. No client certificate is asked
+    /// for: the bearer token is the credential.
+    pub tls_cert: String,
+    pub tls_key: String,
+    /// Serve plain HTTP. Refused unless `bind` is a loopback address, so a
+    /// token never crosses a network in the clear.
+    pub plaintext: bool,
+    /// Per-request limit. VerifyDomainNow and ForceRenew issue certificates
+    /// inside the request, which can take minutes.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1:8444".to_owned(),
+            allowed_ips: Vec::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            plaintext: false,
+            request_timeout_secs: 900,
         }
     }
 }

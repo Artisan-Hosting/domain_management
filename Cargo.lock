@@ -125,16 +125,22 @@ dependencies = [
  "artisan_middleware",
  "aws-credential-types",
  "aws-sdk-s3",
+ "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "glob",
  "hex",
  "hickory-resolver",
+ "hyper 1.11.1",
+ "hyper-util",
  "instant-acme",
+ "ipnet",
  "json_comments",
  "once_cell",
  "prost",
  "psl",
+ "rand 0.8.8",
  "rcgen",
  "reqwest 0.13.5",
  "rpassword",
@@ -146,11 +152,13 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
+ "tokio-rustls 0.26.5",
  "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tower",
  "uuid",
  "x509-parser",
 ]
@@ -741,10 +749,13 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes 1.12.1",
+ "form_urlencoded",
  "futures-util",
  "http 1.5.0",
  "http-body 1.1.0",
  "http-body-util",
+ "hyper 1.11.1",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -752,10 +763,15 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -774,6 +790,7 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -4722,6 +4739,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

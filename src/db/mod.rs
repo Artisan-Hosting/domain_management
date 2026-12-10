@@ -18,6 +18,8 @@
 //! commands and `serve` call it independently rather than assuming
 //! whichever one ran last already did.
 
+pub mod api_tokens;
+pub mod audit;
 pub mod dns_records;
 pub mod domains;
 pub mod freeform;
