@@ -69,14 +69,44 @@ pub async fn serve(config: Config, secrets: Secrets, pool: MySqlPool) -> Result<
         crate::billing::BillingClient::new(&config.billing.grpc_addr)?,
     );
     let reflection_enabled = config.grpc.reflection;
-    let service = service::Domains::new(config, secrets, pool)?;
+    let rest_config = config.rest.clone();
+    let rest_pool = pool.clone();
+    // Shared by the gRPC server and, when enabled, the REST channel: both
+    // serve the very same handlers.
+    let service = std::sync::Arc::new(service::Domains::new(config, secrets, pool)?);
+
+    // One shutdown signal, fanned out to both listeners.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let rest_task = if rest_config.enabled {
+        // Checked here, before anything is served, so a bad `rest` block
+        // stops startup instead of failing quietly in a background task.
+        crate::rest::validate(&rest_config)?;
+        let rest = crate::rest::serve(rest_config, service.clone(), rest_pool, shutdown_rx.clone());
+        Some(tokio::spawn(async move {
+            if let Err(err) = rest.await {
+                log!(LogLevel::Error, "REST channel stopped: {err}");
+            }
+        }))
+    } else {
+        None
+    };
+    let grpc_shutdown = {
+        let mut rx = shutdown_rx;
+        async move {
+            let _ = rx.changed().await;
+        }
+    };
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
 
     let mut builder = Server::builder()
         .tls_config(tls_config)
         .map_err(|e| Error::Config(format!("failed to configure TLS: {e}")))?;
 
     let mut router = builder
-        .add_service(DomainServiceServer::new(service))
+        .add_service(DomainServiceServer::from_arc(service))
         .add_service(crate::proto::tenant_source::tenant_source_server::TenantSourceServer::new(tenants));
 
     if reflection_enabled {
@@ -90,7 +120,7 @@ pub async fn serve(config: Config, secrets: Secrets, pool: MySqlPool) -> Result<
     log!(LogLevel::Info, "gRPC listening on {}", addr);
 
     let result = router
-        .serve_with_shutdown(addr, shutdown_signal())
+        .serve_with_shutdown(addr, grpc_shutdown)
         .await
         .map_err(|e| Error::Config(format!("gRPC server: {e}")));
 
@@ -98,6 +128,14 @@ pub async fn serve(config: Config, secrets: Secrets, pool: MySqlPool) -> Result<
     // stopped accepting connections there is nothing left for it to serve
     // a result to, so its task is aborted rather than awaited.
     worker_task.abort();
+    if let Some(mut rest_task) = rest_task {
+        // Normally already told to stop by the same signal; this waits for
+        // the accept loop to notice. If gRPC stopped on its own (an error),
+        // nothing told REST, so it is aborted rather than left running.
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut rest_task).await.is_err() {
+            rest_task.abort();
+        }
+    }
 
     result
 }

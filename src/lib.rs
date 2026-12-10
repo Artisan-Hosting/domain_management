@@ -68,6 +68,7 @@ pub mod park;
 pub mod proto;
 pub mod publish;
 pub mod reserved;
+pub mod rest;
 pub mod tenant_source;
 pub mod purchasing;
 pub mod vhost;

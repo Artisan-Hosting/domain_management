@@ -17,6 +17,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // agree between the two.
         .build_client(true)
         .file_descriptor_set_path(&descriptor_path)
+        // The REST channel (src/rest) speaks these same messages as JSON.
+        // Field names stay as in the proto (snake_case); enums stay the
+        // integers prost stores them as. `serde(default)` lets a client omit
+        // any field, the same as on the wire.
+        .message_attribute(".domains", "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]")
+        .enum_attribute(".domains", "#[derive(serde::Serialize, serde::Deserialize)]")
         .compile_protos(&["proto/domains.proto"], &["proto"])?;
 
     // === accounts.proto, vendored from ais_auth ===

@@ -79,6 +79,12 @@ enum Command {
     /// Apply pending database migrations and exit.
     Migrate,
 
+    /// Mint, list or revoke tokens for the REST channel (`rest` in the config).
+    ApiToken {
+        #[command(subcommand)]
+        command: ApiTokenCommand,
+    },
+
     /// Read everything that already exists -- the domain list, the nginx
     /// tree, the certificates on disk -- and write an inventory plus a plan
     /// file to review. Read-only: safe to run against production at any time.
@@ -199,6 +205,32 @@ enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+enum ApiTokenCommand {
+    /// Mint a token. It is printed once and only its hash is stored.
+    Create {
+        /// A unique name for whoever holds the token; recorded as `api:<name>`.
+        #[arg(long)]
+        name: String,
+        /// The one organization (UUID) this token acts in, as an org Admin.
+        #[arg(long)]
+        org: String,
+        /// Comma list of read, write, elevated, publish.
+        #[arg(long, default_value = "read,write")]
+        scopes: String,
+        /// A runner the token may point hostnames at; repeat for more.
+        #[arg(long = "runner")]
+        runners: Vec<String>,
+    },
+    /// List tokens (never the tokens themselves).
+    List,
+    /// Revoke a token by name. Takes effect on its next request.
+    Revoke {
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum PlanCommand {
     /// Print what a plan file would do.
     Show {
@@ -251,6 +283,7 @@ async fn run(cli: Cli) -> Result<()> {
             log!(LogLevel::Info, "migrations applied");
             Ok(())
         }
+        Command::ApiToken { command } => api_token_command(&secrets, command).await,
         Command::Scan {
             domains_file,
             inventory_out,
@@ -716,4 +749,61 @@ async fn serve(config: Config, secrets: Secrets) -> Result<()> {
     log!(LogLevel::Info, "database ready");
 
     grpc::serve(config, secrets, pool).await
+}
+
+async fn api_token_command(secrets: &Secrets, command: ApiTokenCommand) -> Result<()> {
+    use ais_domains::rest::principal::Scopes;
+    use db::api_tokens;
+
+    let pool = db::connect(&secrets.database_url).await?;
+    match command {
+        ApiTokenCommand::Create { name, org, scopes, runners } => {
+            let name = name.trim().to_owned();
+            if name.is_empty() || name.len() > 64 {
+                return Err(error::Error::Config("--name must be 1-64 characters".into()));
+            }
+            let org = org.trim().to_owned();
+            if org.is_empty() || org == "0" {
+                return Err(error::Error::Config("--org must name a real organization".into()));
+            }
+            let scopes = Scopes::parse(&scopes).map_err(error::Error::Config)?;
+            if scopes == Scopes::default() {
+                return Err(error::Error::Config("--scopes must grant something".into()));
+            }
+
+            let token = api_tokens::generate();
+            api_tokens::insert(&pool, &name, &api_tokens::hash(&token), &org, scopes, &runners).await?;
+            eprintln!("token {name:?} for organization {org} with scopes {}; store it now, it is not shown again:", scopes.to_list());
+            println!("{token}");
+            Ok(())
+        }
+        ApiTokenCommand::List => {
+            for row in api_tokens::list(&pool).await? {
+                let state = if row.revoked_at.is_some() { "revoked" } else { "active" };
+                let last_used = row
+                    .last_used_at
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_else(|| "never".into());
+                println!(
+                    "{}\t{}\torg={}\tscopes={}\trunners={}\tlast_used={}",
+                    row.name,
+                    state,
+                    row.organization_id,
+                    row.scopes,
+                    if row.runner_ids.is_empty() { "-".to_owned() } else { row.runner_ids.join(",") },
+                    last_used
+                );
+            }
+            Ok(())
+        }
+        ApiTokenCommand::Revoke { name } => {
+            if api_tokens::revoke(&pool, &name).await? {
+                log!(LogLevel::Info, "token {name:?} revoked");
+                Ok(())
+            } else {
+                Err(error::Error::Config(format!("no active token named {name:?}")))
+            }
+        }
+    }
 }

@@ -313,3 +313,110 @@ message:
 | `FAILED_PRECONDITION` | A feature is switched off (purchasing, free addresses), the name isn't registrable, or a quote was already used |
 | `UNAVAILABLE` | A service this one depends on (such as `ais_auth`) could not be reached. Safe to retry. |
 | `INTERNAL` | A failure on our side, including Let's Encrypt and Cloudflare errors. The message includes the upstream error. |
+
+## REST channel
+
+For a trusted integration that should not hold an `ais_auth` session, the
+service can also serve the same RPCs as JSON over HTTPS. It is off unless
+`rest.enabled` is set. The handlers are the same ones gRPC serves, so the
+domain, DNS and certificate behaviour described above is identical.
+
+### Turning it on
+
+The migration `migrations/0011_api_tokens.sql` must be applied first. Then add
+a `rest` block to `ais_domains.json`:
+
+```json
+"rest": {
+  "enabled": true,
+  "bind": "10.2.0.5:8444",
+  "allowed_ips": ["10.2.0.9"],
+  "tls_cert": "",
+  "tls_key": "",
+  "request_timeout_secs": 900
+}
+```
+
+| Setting | Meaning |
+|---|---|
+| `bind` | The address to listen on. Use the one private interface the integration reaches, not `0.0.0.0`. |
+| `allowed_ips` | Exact IPs or CIDRs. This is checked against the TCP peer address, before the TLS handshake and again on every request. `X-Forwarded-For` and similar headers are ignored. If the list is empty the service refuses to start. |
+| `tls_cert`, `tls_key` | PEM files. If empty, the gRPC server's own (`MTLS_CERT_PATH`, `MTLS_KEY_PATH`) are used. No client certificate is asked for: the bearer token is the credential. |
+| `plaintext` | Serves plain HTTP. Only allowed when `bind` is a loopback address. |
+| `request_timeout_secs` | The per-request limit. `VerifyDomainNow` and `ForceRenew` issue certificates inside the request and can take minutes, so clients need a long timeout too. |
+
+### Tokens
+
+Tokens are minted by this service and stored only as a SHA-256 hash:
+
+```
+ais_domains api-token create --name my-tool --org <organization uuid> --scopes read,write
+ais_domains api-token list
+ais_domains api-token revoke --name my-tool
+```
+
+`create` prints the token (`aisd_...`) once. Every token is pinned to one
+organization and acts there as an org Admin, with these limits:
+
+| Scope | Allows |
+|---|---|
+| `read` | `Get*`, `List*`, `SearchDomains`, `QuoteDomain`, `CheckFreeName`, `ValidateFreeformVhost` |
+| `write` | Every other method below. Org checks apply exactly as for a gRPC Admin. |
+| `elevated` | Stands in for the elevated token. Needed for `RemoveDomain`, `ForceRenew`, `DeleteDnsRecord`, `ApplyFreeformVhost`, `ConvertVhost` and moving a domain between organizations. |
+| `publish` | `PublishNow` and `ListReleases`. A release ships the whole tree for every organization. |
+
+`--runner <id>` (repeatable) lists the runners the token may point hostnames
+at. Without one, calls that name a `runner_id` are refused. A revoked token
+stops working on its next request.
+
+### Calling it
+
+```
+curl --cacert ca.pem -H "Authorization: Bearer aisd_..." \
+     -d '{"fqdn": "shop.example.com"}' https://10.2.0.5:8444/v1/AddDomain
+```
+
+Every method is `POST /v1/<RpcName>`. The body is the gRPC request message as
+JSON, and the response is the gRPC response message as JSON.
+
+- Field names are as written in `proto/domains.proto` (snake_case).
+- Omitted fields take their defaults.
+- Enums are their numbers.
+- `access_token` and `elevated_token` are ignored if sent.
+- `GET /healthz` answers `ok` to allowed peers without a token.
+
+**Served:** `SearchDomains`, `QuoteDomain`, `GetOrder`, `ListOrders`,
+`AddDomain`, `GetDomain`, `ListDomains`, `RemoveDomain`, `VerifyDomainNow`,
+`AttachDomain`, `DetachDomain`, `ValidateFreeformVhost`, `ApplyFreeformVhost`,
+`InviteDomainMember`, `ListDomainMembers`, `RemoveDomainMember`,
+`ListDnsRecords`, `CreateDnsRecord`, `UpdateDnsRecord`, `DeleteDnsRecord`,
+`AssignDomain`, `ListAdoptedVhosts`, `GetAdoptedVhostContent`, `ConvertVhost`,
+`ListCertificates`, `ForceRenew`, `PublishNow`, `ListReleases`,
+`CheckFreeName`, `ClaimFreeAddress`.
+
+**Not served:**
+- `WatchDomain`, because it streams. Poll `GetDomain` instead.
+- `CreateOrder`, because it spends money.
+- The Super-only operator calls.
+
+Errors come back as `{"code": "...", "message": "..."}`. The HTTP status for
+each code:
+
+| Code | HTTP |
+|---|---|
+| `InvalidArgument` | 400 |
+| `Unauthenticated` | 401 |
+| `PermissionDenied` | 403 (wrong address, scope or organization) |
+| `NotFound` | 404 |
+| `FailedPrecondition`, `AlreadyExists` | 409 |
+| `ResourceExhausted` | 429 |
+| `Unavailable` | 503 |
+| `DeadlineExceeded` | 504 |
+| anything else | 500 |
+
+Every call that can change state is written to `audit_log`:
+- **actor:** `api:<name>`;
+- **organization:** the token's organization;
+- **action:** the method;
+- **target:** the domain named in the body;
+- **detail:** the client IP and HTTP status.

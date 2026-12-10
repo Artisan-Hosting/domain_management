@@ -141,6 +141,11 @@ impl Domains {
     /// trusted because Portal forwarded it -- Portal has already done its own
     /// check, and two independent checks is the point.
     async fn caller(&self, access_token: &str) -> Result<Claims, Status> {
+        // A REST call (see `crate::rest`) was authenticated by its own bearer
+        // token before reaching here; the gRPC server never sets this.
+        if let Some(principal) = crate::rest::principal::current() {
+            return Ok(principal.claims());
+        }
         if access_token.is_empty() {
             return Err(Status::unauthenticated("no access token"));
         }
@@ -155,6 +160,13 @@ impl Domains {
     /// satisfied by pasting the same token twice. `ais_auth` mints
     /// [`TokenType::Elevated`] only after re-checking the password.
     async fn elevated(&self, elevated_token: &str, caller: &Claims) -> Result<(), Status> {
+        // Over REST, the token's `elevated` scope is the step-up.
+        if let Some(principal) = crate::rest::principal::current() {
+            if principal.scopes.elevated {
+                return Ok(());
+            }
+            return Err(Status::permission_denied("this needs a token with the elevated scope"));
+        }
         if elevated_token.is_empty() {
             return Err(Status::permission_denied("this needs an elevated token"));
         }
@@ -172,6 +184,25 @@ impl Domains {
         }
 
         Ok(())
+    }
+
+    /// `ais_auth.EvaluateAccess`, or for a REST call, the token's own
+    /// answer (`ApiPrincipal::evaluate_access`). Every grant-tier question
+    /// in this service goes through here, so no REST call reaches ais_auth.
+    async fn evaluate_access(
+        &self,
+        claims: &Claims,
+        resource_type: ResourceType,
+        resource_id: &str,
+        action: Action,
+    ) -> Result<bool, Status> {
+        if let Some(principal) = crate::rest::principal::current() {
+            return Ok(principal.evaluate_access(resource_type, resource_id, action));
+        }
+        self.auth
+            .evaluate_access(claims, resource_type, resource_id, action)
+            .await
+            .map_err(Status::from)
     }
 
     /// Whether the caller may write the runner a domain is being pointed at.
@@ -194,10 +225,8 @@ impl Domains {
         }
 
         let allowed = self
-            .auth
             .evaluate_access(claims, ResourceType::Project, runner_id, Action::Write)
-            .await
-            .map_err(Status::from)?;
+            .await?;
 
         Ok(Some(allowed))
     }
@@ -239,10 +268,8 @@ impl Domains {
         }
 
         let allowed = self
-            .auth
             .evaluate_access(claims, ResourceType::Domain, &domain_id.to_string(), action)
-            .await
-            .map_err(Status::from)?;
+            .await?;
 
         if !allowed {
             return Err(Status::permission_denied("not permitted for this domain"));
@@ -876,10 +903,8 @@ impl DomainService for Domains {
         }
 
         let allowed = self
-            .auth
             .evaluate_access(&claims, ResourceType::Domain, "", Action::Purchase)
-            .await
-            .map_err(Status::from)?;
+            .await?;
         if !allowed && claims.role != Role::Super {
             return Err(Status::permission_denied("not permitted to purchase domains"));
         }
@@ -1068,10 +1093,8 @@ impl DomainService for Domains {
         let req = request.into_inner();
         let claims = self.caller(&req.access_token).await?;
         let allowed = self
-            .auth
             .evaluate_access(&claims, ResourceType::Domain, "", Action::Write)
-            .await
-            .map_err(Status::from)?;
+            .await?;
         if !allowed && claims.role != Role::Super {
             return Err(Status::permission_denied("not permitted to add domains"));
         }
@@ -2811,7 +2834,10 @@ impl DomainService for Domains {
         if claims.kind != TokenType::Elevated {
             return Err(Status::permission_denied("this needs an elevated token"));
         }
-        if claims.role != Role::Super {
+        // The one Super-only RPC a REST token may reach, with its `publish`
+        // scope: a release ships the whole tree, for every org.
+        let rest_publisher = crate::rest::principal::current().is_some_and(|p| p.scopes.publish);
+        if claims.role != Role::Super && !rest_publisher {
             return Err(Status::permission_denied("publishing requires a super user"));
         }
 
@@ -2849,7 +2875,8 @@ impl DomainService for Domains {
     ) -> Result<Response<ListReleasesResponse>, Status> {
         let req = request.into_inner();
         let claims = self.caller(&req.access_token).await?;
-        if claims.role != Role::Super {
+        let rest_publisher = crate::rest::principal::current().is_some_and(|p| p.scopes.publish);
+        if claims.role != Role::Super && !rest_publisher {
             return Err(Status::permission_denied("listing releases requires a super user"));
         }
 
@@ -2929,6 +2956,78 @@ mod authorization_contracts {
         config.billing.grpc_addr = "http://127.0.0.1:1".to_owned();
 
         Domains::new(config, secrets, pool).expect("service")
+    }
+
+    fn rest_principal(scopes: &str) -> crate::rest::principal::ApiPrincipal {
+        crate::rest::principal::ApiPrincipal {
+            token_id: 1,
+            name: "tool".into(),
+            organization_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into(),
+            scopes: crate::rest::principal::Scopes::parse(scopes).unwrap(),
+            runner_ids: vec!["runner-a".into()],
+        }
+    }
+
+    /// A REST call is answered from its token, never from ais_auth (which is
+    /// unreachable here, so any call to it would fail the test).
+    #[tokio::test]
+    async fn a_rest_principal_is_an_org_admin_without_asking_ais_auth() {
+        use crate::rest::principal::API_PRINCIPAL;
+        let service = service();
+
+        let claims = API_PRINCIPAL
+            .scope(rest_principal("read,write"), service.caller(""))
+            .await
+            .expect("a REST principal needs no access token");
+        assert_eq!(claims.role, Role::Admin);
+        assert_eq!(claims.sub, "api:tool");
+        assert_eq!(claims.organization_id, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        assert!(claims.kind != TokenType::Elevated);
+
+        // Step-up follows the `elevated` scope.
+        let denied = API_PRINCIPAL.scope(rest_principal("write"), service.elevated("", &claims)).await;
+        assert_eq!(denied.unwrap_err().code(), Code::PermissionDenied);
+        API_PRINCIPAL
+            .scope(rest_principal("write,elevated"), service.elevated("", &claims))
+            .await
+            .expect("elevated scope is the step-up");
+
+        // Grant tier and runners come from the token.
+        let delete = API_PRINCIPAL
+            .scope(rest_principal("write"), service.require_domain_grant(&claims, 7, Action::Delete))
+            .await;
+        assert_eq!(delete.unwrap_err().code(), Code::PermissionDenied);
+        API_PRINCIPAL
+            .scope(rest_principal("write,elevated"), service.require_domain_grant(&claims, 7, Action::Delete))
+            .await
+            .expect("elevated tokens may delete");
+        let runner = API_PRINCIPAL.scope(rest_principal("write"), service.may_write_runner(&claims, "runner-a")).await;
+        assert_eq!(runner.unwrap(), Some(true));
+        let runner = API_PRINCIPAL.scope(rest_principal("write"), service.may_write_runner(&claims, "runner-b")).await;
+        assert_eq!(runner.unwrap(), Some(false));
+    }
+
+    /// Outside a REST scope nothing changes: an empty token is still refused.
+    #[tokio::test]
+    async fn without_a_rest_principal_an_empty_token_is_still_refused() {
+        let status = service().caller("").await.unwrap_err();
+        assert_eq!(status.code(), Code::Unauthenticated);
+    }
+
+    /// PublishNow is Super-only except for a REST token with `publish`.
+    #[tokio::test]
+    async fn publishing_over_rest_needs_the_publish_scope() {
+        use crate::rest::principal::API_PRINCIPAL;
+        let service = service();
+        let status = API_PRINCIPAL
+            .scope(
+                rest_principal("read,write,elevated"),
+                service.publish_now(Request::new(PublishNowRequest::default())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(status.message().contains("super"), "{}", status.message());
     }
 
     /// An empty token (`access_token` or `elevated_token`, whichever the RPC
