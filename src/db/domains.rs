@@ -114,7 +114,11 @@ pub async fn list(
 
 /// Records a BYO domain a caller has just claimed. Ownership is not yet
 /// proven -- `status` starts at `pending_dns` and stays there until
-/// `VerifyDomainNow` confirms the `_ais-domains-verify` TXT token below.
+/// `VerifyDomainNow` confirms it.
+///
+/// New claims pass an empty `ownership_token` (stored as NULL): their proof
+/// is the `_acme-challenge` CNAME at their own `challenge_target`. Rows that
+/// still carry a token were claimed under the older TXT scheme and keep it.
 pub async fn insert_byo(
     pool: &MySqlPool,
     fqdn: &str,
@@ -124,6 +128,7 @@ pub async fn insert_byo(
     challenge_target: &str,
 ) -> Result<u64> {
     let runner_id = (!runner_id.is_empty()).then_some(runner_id);
+    let ownership_token = (!ownership_token.is_empty()).then_some(ownership_token);
 
     let result = sqlx::query(
         "INSERT INTO domains (fqdn, organization_id, runner_id, source, status, challenge_target, \
