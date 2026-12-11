@@ -1220,8 +1220,10 @@ impl DomainService for Domains {
 
         // 5. New and unrelated to anything we hold: the customer owns the DNS.
         //    `may_add_domain` is the role bar. A tenant then has to *prove* the
-        //    name is theirs (a TXT token, checked by VerifyDomainNow) before it
-        //    is accepted -- otherwise any org Admin could claim any unowned name.
+        //    name is theirs before it is accepted -- otherwise any org Admin
+        //    could claim any unowned name. The proof is the `_acme-challenge`
+        //    CNAME at a target made fresh for this claim (see
+        //    `Config::claim_challenge_target`), checked by VerifyDomainNow.
         //    Only Super, the operator, is trusted to add one without proof.
         authz::may_add_domain(claims.role, &claims.organization_id)
             .map_err(|denial| denial.into_status(&fqdn))?;
@@ -1230,25 +1232,26 @@ impl DomainService for Domains {
             let organization_id = org
                 .clone()
                 .ok_or_else(|| Status::permission_denied(authz::Denial::NoOrg.message("")))?;
-            let ownership_token = uuid::Uuid::new_v4().to_string();
-            let challenge_target = self.config.challenge_target_for(&fqdn);
+            let challenge_target = self.config.claim_challenge_target();
 
             let domain_id = domains_db::insert_byo(
                 &self.pool,
                 &fqdn,
                 &organization_id,
                 &req.runner_id,
-                &ownership_token,
+                "",
                 &challenge_target,
             )
             .await
             .map_err(Status::from)?;
 
             let mut required_records = vec![RequiredRecord {
-                r#type: "TXT".to_owned(),
-                name: format!("_ais-domains-verify.{fqdn}"),
-                content: ownership_token,
-                note: "proves you control this domain; create this first, then call VerifyDomainNow".to_owned(),
+                r#type: "CNAME".to_owned(),
+                name: format!("_acme-challenge.{fqdn}"),
+                content: challenge_target,
+                note: "proves you control this domain, and lets us issue and renew its certificate; \
+                       create this, then call VerifyDomainNow"
+                    .to_owned(),
             }];
             for ip in &self.config.dns.edge_ipv4 {
                 required_records.push(RequiredRecord {
@@ -1266,12 +1269,6 @@ impl DomainService for Domains {
                     note: "points this domain at our edge".to_owned(),
                 });
             }
-            required_records.push(RequiredRecord {
-                r#type: "CNAME".to_owned(),
-                name: format!("_acme-challenge.{fqdn}"),
-                content: challenge_target,
-                note: "lets us issue and renew your certificate with no further steps".to_owned(),
-            });
 
             let row = domains_db::find_full(&self.pool, domain_id)
                 .await
@@ -1285,7 +1282,7 @@ impl DomainService for Domains {
                 required_records,
                 outcome: AddDomainOutcome::NeedsDns as i32,
                 notes: vec![format!(
-                    "{fqdn} is recorded but not yet yours: create the TXT record below, then call VerifyDomainNow."
+                    "{fqdn} is recorded but not yet yours: create the _acme-challenge CNAME below, then call VerifyDomainNow."
                 )],
             }));
         }
@@ -1468,23 +1465,36 @@ impl DomainService for Domains {
         // Step one, BYO only: prove control of the name before anything else
         // is even checked. Purchased and imported domains skip this --
         // ownership was never in question for either.
+        //
+        // The proof is the `_acme-challenge` CNAME pointing at this row's own
+        // `challenge_target`, which new claims get fresh and unguessable.
+        // Rows claimed under the older scheme still carry a TXT token, and
+        // keep proving with it: their target is the name's public hash, so a
+        // CNAME to it proves nothing about who is claiming.
         if row.source == "byo" && !row.ownership_verified {
-            let Some(token) = &row.ownership_token else {
-                return Err(Status::internal(format!("{}: no ownership token on record", row.fqdn)));
+            let proven = match row.ownership_token.as_deref().filter(|token| !token.is_empty()) {
+                Some(token) => probe
+                    .txt(&format!("_ais-domains-verify.{}", row.fqdn))
+                    .await
+                    .map_err(Status::from)?
+                    .iter()
+                    .any(|value| value == token),
+                None => probe
+                    .challenge_cname_ok(&row.fqdn, &row.challenge_target)
+                    .await
+                    .map_err(Status::from)?,
             };
-            let values = probe
-                .txt(&format!("_ais-domains-verify.{}", row.fqdn))
-                .await
-                .map_err(Status::from)?;
 
-            if !values.iter().any(|value| value == token) {
-                domains_db::set_last_error(
-                    &self.pool,
-                    row.id,
-                    Some("ownership TXT record not found yet; create it and try again"),
-                )
-                .await
-                .ok();
+            if !proven {
+                let message = if row.ownership_token.as_deref().is_some_and(|t| !t.is_empty()) {
+                    "ownership TXT record not found yet; create it and try again".to_owned()
+                } else {
+                    format!(
+                        "ownership not proven yet: _acme-challenge.{} must be a CNAME to {}",
+                        row.fqdn, row.challenge_target
+                    )
+                };
+                domains_db::set_last_error(&self.pool, row.id, Some(&message)).await.ok();
                 let updated = domains_db::find_full(&self.pool, row.id).await.map_err(Status::from)?.unwrap();
                 return Ok(Response::new(domain_response(&updated)));
             }

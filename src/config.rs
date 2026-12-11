@@ -481,6 +481,22 @@ impl Config {
     /// Per-domain challenge target, so two issuances running at once cannot
     /// stack TXT records on one name or delete each other's during cleanup.
     /// Imported domains keep whatever target they were migrated with.
+    /// A fresh, unguessable target for a new BYO claim. A tenant's CNAME at
+    /// `_acme-challenge.<fqdn>` pointing here is what proves they control the
+    /// name, so the target must not be computable from the name alone: with
+    /// [`Self::challenge_target_for`]'s hash, a CNAME left behind by an
+    /// earlier owner (or an earlier claim) would prove control for whoever
+    /// claimed the name next. 32 hex characters, so it can never collide
+    /// with that 16-character per-domain hash on the shared alias zone.
+    pub fn claim_challenge_target(&self) -> String {
+        format!(
+            "{}.{}.{}",
+            uuid::Uuid::new_v4().simple(),
+            self.acme.alias_subdomain,
+            self.acme.alias_zone
+        )
+    }
+
     pub fn challenge_target_for(&self, fqdn: &str) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(fqdn.as_bytes());
@@ -630,6 +646,21 @@ fn parse_env_file(path: &Path) -> Result<HashMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_targets_are_fresh_unguessable_and_distinct_from_the_hash() {
+        let config = Config::default();
+        let a = config.claim_challenge_target();
+        let b = config.claim_challenge_target();
+
+        assert_ne!(a, b, "every claim gets its own target");
+        assert!(a.ends_with(".acme.artisanhosting.net"));
+        let label = a.split('.').next().unwrap();
+        assert_eq!(label.len(), 32);
+        assert!(label.chars().all(|c| c.is_ascii_hexdigit()));
+        let hashed = config.challenge_target_for("example.com");
+        assert_eq!(hashed.split('.').next().unwrap().len(), 16, "cannot collide with the per-domain hash");
+    }
 
     #[test]
     fn challenge_targets_are_per_domain_and_stable() {

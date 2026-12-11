@@ -270,29 +270,27 @@ async fn certificate_cooldown_is_none_until_one_is_recorded() {
 }
 
 #[tokio::test]
-async fn a_byo_domain_missing_its_ownership_token_is_a_data_bug_verify_domain_now_can_detect() {
-    // `AddDomain` always sets a token, so this is a defensive check on data
-    // that should never occur in practice -- but the handler has to do
-    // something sane if it ever does, and this proves the row shape it
-    // reads back supports telling the difference (`None` vs a real token)
-    // without needing to touch the network to find out.
+async fn a_new_byo_claim_stores_no_token_and_proves_with_its_challenge_cname() {
+    // `AddDomain` now passes an empty token: proof of control is the
+    // `_acme-challenge` CNAME at the row's own, per-claim target. The empty
+    // token must land as NULL, which is what sends VerifyDomainNow down the
+    // CNAME branch rather than the legacy TXT one.
     if !have_mariadb() {
         eprintln!("skipping: mariadb-install-db/mariadbd not available");
         return;
     }
-    let db = TestDb::start("missing_token").await;
+    let db = TestDb::start("cname_proof").await;
 
-    let id = db::domains::insert_byo(&db.pool, "broken.example.com", ORG_A, "", "t", "target").await.unwrap();
-    sqlx::query("UPDATE domains SET ownership_token = NULL WHERE id = ?")
-        .bind(id)
-        .execute(&db.pool)
+    let id = db::domains::insert_byo(&db.pool, "new.example.com", ORG_A, "", "", "0123abcd.acme.example.net")
         .await
         .unwrap();
 
     let row = db::domains::find_full(&db.pool, id).await.unwrap().unwrap();
     assert_eq!(row.source, "byo");
+    assert_eq!(row.status, "pending_dns");
     assert!(!row.ownership_verified);
-    assert!(row.ownership_token.is_none(), "the handler's `let Some(token) = ... else` branch is what this proves");
+    assert!(row.ownership_token.is_none(), "an empty token is stored as NULL");
+    assert_eq!(row.challenge_target, "0123abcd.acme.example.net");
 }
 
 #[tokio::test]

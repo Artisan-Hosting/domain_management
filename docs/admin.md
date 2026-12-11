@@ -84,7 +84,7 @@ ACTIVE <-> RENEWING        any -> ERROR (see last_error)        REMOVED
 | already recorded | `LINKED` | Nothing changes. The vhost is written if backends were given. |
 | served by the edge's configs but not recorded | `ADOPTED` | Recorded and the vhost left as written. Non-Super callers must own the parent domain. |
 | new, under a domain the caller owns | `PROVISIONED` | DNS written through Cloudflare if we hold the zone, plus the vhost if backends were given. Covered by the parent's wildcard certificate, so nothing is issued. |
-| anything else | `NEEDS_DNS` | Recorded as `PENDING_DNS`. The response lists the records the owner must create. |
+| anything else | `NEEDS_DNS` | Recorded as `PENDING_DNS`. The response lists the records the owner must create: the `_acme-challenge` CNAME, which also proves they control the name, and the A/AAAA records to the edge. |
 
 A subdomain also falls back to `NEEDS_DNS` if Cloudflare is not configured, the
 zone isn't ours, or the write fails. `notes` in the response says why.
@@ -102,7 +102,11 @@ You can add `staging.yours.com` if you own `yours.com`, but not
 **Nothing checks a pending domain on a timer yet.** A `PENDING_DNS` domain
 stays there until something calls `VerifyDomainNow`. The call:
 
-1. For a BYO domain, checks the ownership token first.
+1. For a BYO domain, checks proof of control first: the `_acme-challenge`
+   CNAME pointing at the target `AddDomain` returned. Each claim gets its own
+   random target, so a CNAME left over from an earlier claim doesn't count.
+   Domains claimed before this change still prove with their
+   `_ais-domains-verify` TXT record.
 2. Checks that the domain resolves to the edge and that the ACME challenge
    CNAME is in place.
 3. If everything checks out and the domain isn't already `ACTIVE`, issues its
