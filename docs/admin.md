@@ -108,7 +108,11 @@ stays there until something calls `VerifyDomainNow`. The call:
    Domains claimed before this change still prove with their
    `_ais-domains-verify` TXT record.
 2. Checks that the domain resolves to the edge and that the ACME challenge
-   CNAME is in place.
+   CNAME is in place. Set `skip_edge_check` to skip the first part. Issuance
+   only follows the `_acme-challenge` CNAME (DNS-01), so this lets you get the
+   certificate (`<fqdn>` and `*.<fqdn>`) before, or without, pointing the name
+   itself at the edge. One use is a wildcard that only its subdomains serve.
+   Proof of control and the CNAME are still required.
 3. If everything checks out and the domain isn't already `ACTIVE`, issues its
    certificate and marks it `ACTIVE`. A failed issuance sets `ERROR` with the
    reason.

@@ -399,6 +399,12 @@ message RemoveDomainResponse {
 message VerifyDomainRequest {
   string access_token = 1;
   string id_or_fqdn = 2;
+  // Issue without checking that the name itself resolves to the edge.
+  // Issuance only needs the _acme-challenge CNAME (DNS-01), so this is for a
+  // domain whose certificate is wanted before, or without, pointing the name
+  // itself at us -- e.g. a wildcard used only by its subdomains. Proof of
+  // control and the CNAME are still required.
+  bool skip_edge_check = 3;
 }
 
 message WatchDomainRequest {

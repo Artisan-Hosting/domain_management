@@ -250,5 +250,10 @@ mod tests {
         let back = serde_json::to_value(&req).unwrap();
         assert_eq!(back["fqdn"], "shop.example.com");
         assert!(serde_json::from_value::<GetDomainRequest>(serde_json::json!({"id_or_fqdn": 5})).is_err());
+        let verify: VerifyDomainRequest =
+            serde_json::from_value(serde_json::json!({"id_or_fqdn": "a.example.com", "skip_edge_check": true})).unwrap();
+        assert!(verify.skip_edge_check);
+        let verify: VerifyDomainRequest = serde_json::from_value(serde_json::json!({"id_or_fqdn": "a.example.com"})).unwrap();
+        assert!(!verify.skip_edge_check, "off unless asked for");
     }
 }
