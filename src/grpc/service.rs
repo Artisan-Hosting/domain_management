@@ -1513,7 +1513,10 @@ impl DomainService for Domains {
             .chain(self.config.dns.edge_ipv6.iter())
             .filter_map(|ip| ip.parse().ok())
             .collect();
-        let edge_ok = probe.resolves_to_edge(&row.fqdn, &expected).await.unwrap_or(false);
+        // The edge check is about serving the name, not issuing for it:
+        // DNS-01 only follows the `_acme-challenge` CNAME. A caller that wants
+        // the certificate without pointing the name itself at us skips it.
+        let edge_ok = req.skip_edge_check || probe.resolves_to_edge(&row.fqdn, &expected).await.unwrap_or(false);
         let cname_ok = probe.challenge_cname_ok(&row.fqdn, &row.challenge_target).await.unwrap_or(false);
 
         if !edge_ok || !cname_ok {
@@ -1552,7 +1555,12 @@ impl DomainService for Domains {
                         }
                     }
                     domains_db::set_status(&self.pool, row.id, "active", None).await.map_err(Status::from)?;
-                    log!(LogLevel::Info, "{}: verified and issued", row.fqdn);
+                    log!(
+                        LogLevel::Info,
+                        "{}: verified and issued{}",
+                        row.fqdn,
+                        if req.skip_edge_check { " (edge check skipped)" } else { "" }
+                    );
                 }
                 Err(err) => {
                     domains_db::set_status(&self.pool, row.id, "error", Some(&err.to_string())).await.ok();
